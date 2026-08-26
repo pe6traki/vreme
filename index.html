@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="bg">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0f3a8f" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Време" />
+    <title>Време — прогноза за 3 дни</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="app-header">
+        <h1>🌦️ Време</h1>
+        <div class="search-box">
+          <input id="search-input" type="text" placeholder="Търси населено място…" autocomplete="off" />
+          <ul id="search-results" class="search-results hidden"></ul>
+        </div>
+        <button id="refresh-btn" title="Опресни" aria-label="Опресни">🔄</button>
+        <button id="geo-btn" title="Моето местоположение" aria-label="Моето местоположение">📍</button>
+      </header>
+
+      <main>
+        <div id="alert-banner" class="alert-banner hidden"></div>
+
+        <section id="current-card" class="current-card">
+          <p class="loading">Зареждане на прогнозата…</p>
+        </section>
+
+        <nav id="day-tabs" class="day-tabs"></nav>
+
+        <section id="hourly-timeline" class="hourly-timeline"></section>
+
+        <section id="daily-summary" class="daily-summary"></section>
+
+        <section class="map-section">
+          <div class="map-header">
+            <h2>Радар на валежите</h2>
+            <div class="map-controls">
+              <button id="wind-toggle" class="active">💨 Скрий посоката</button>
+              <button id="radar-play">▶️ Анимация</button>
+              <span id="radar-time" class="radar-time"></span>
+            </div>
+          </div>
+          <div id="map" class="map"></div>
+        </section>
+
+        <section class="warnings-section">
+          <h2>⚠️ Официални предупреждения</h2>
+          <div id="official-warnings"><p class="loading">Зареждане…</p></div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
