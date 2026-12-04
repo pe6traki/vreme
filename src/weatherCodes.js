@@ -30,8 +30,22 @@ export const WEATHER_CODES = {
   99: { desc: 'Силна гръмотевична буря с градушка', icon: '⛈️', thunder: true, rain: true },
 }
 
-export function weatherInfo(code) {
-  return WEATHER_CODES[code] ?? { desc: 'Няма данни', icon: '❓' }
+// Icons that show a sun get a night variant, so a clear evening isn't shown as ☀️.
+const NIGHT_ICONS = {
+  0: '🌙',
+  1: '🌙',
+  2: '☁️',
+  51: '🌧️',
+  53: '🌧️',
+  61: '🌧️',
+  80: '🌧️',
+}
+
+// `isDay` is Open-Meteo's is_day flag (1 = day, 0 = night); omit it to get the day icon.
+export function weatherInfo(code, isDay = 1) {
+  const info = WEATHER_CODES[code] ?? { desc: 'Няма данни', icon: '❓' }
+  if (isDay === 0 && NIGHT_ICONS[code]) return { ...info, icon: NIGHT_ICONS[code] }
+  return info
 }
 
 const DIRECTIONS = ['С', 'ССИ', 'СИ', 'ИСИ', 'И', 'ИЮИ', 'ЮИ', 'ЮЮИ', 'Ю', 'ЮЮЗ', 'ЮЗ', 'ЗЮЗ', 'З', 'ЗСЗ', 'СЗ', 'ССЗ']

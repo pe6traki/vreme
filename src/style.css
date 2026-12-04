@@ -193,6 +193,12 @@ body {
   font-size: 1rem;
 }
 
+.current-updated {
+  margin-top: 12px;
+  font-size: 0.75rem;
+  color: var(--text-dim);
+}
+
 .loading,
 .error {
   color: var(--text-dim);
@@ -316,6 +322,12 @@ body {
   grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
   gap: 10px;
   margin-bottom: 24px;
+}
+
+.summary-caption {
+  grid-column: 1 / -1;
+  font-size: 0.8rem;
+  color: var(--text-dim);
 }
 
 .summary-item {
@@ -497,6 +509,12 @@ body {
 
 .warnings-toggle:hover {
   border-color: var(--accent);
+}
+
+.warnings-meta {
+  margin: 8px 0 0;
+  font-size: 0.75rem;
+  color: var(--text-dim);
 }
 
 @media (max-width: 560px) {

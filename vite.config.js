@@ -18,20 +18,31 @@ function meteoalarmDevProxy() {
       server.middlewares.use(`${BASE}meteoalarm.php`, async (req, res) => {
         try {
           const xml = await fetch(METEOALARM_FEED_URL).then((r) => r.text())
-          const warnings = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map(([, block]) => {
-            const get = (tag) => block.match(new RegExp(`<cap:${tag}>([\\s\\S]*?)</cap:${tag}>`))?.[1]?.trim() ?? ''
-            const severity = get('severity')
-            return {
-              region: get('areaDesc'),
-              event: get('event'),
-              severity,
-              color: SEVERITY_COLOR[severity] ?? 'yellow',
-              onset: get('onset'),
-              expires: get('expires'),
-            }
-          })
+          const now = Date.now()
+          const warnings = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)]
+            .map(([, block]) => {
+              const get = (tag) => block.match(new RegExp(`<cap:${tag}>([\\s\\S]*?)</cap:${tag}>`))?.[1]?.trim() ?? ''
+              const nuts3 = block.match(/<valueName>NUTS3<\/valueName>\s*<value>([^<]*)<\/value>/)?.[1]?.trim() ?? ''
+              const severity = get('severity')
+              return {
+                status: get('status'),
+                messageType: get('message_type') || get('msgType'),
+                region: get('areaDesc'),
+                nuts3,
+                event: get('event'),
+                title: block.match(/<title>([\s\S]*?)<\/title>/)?.[1]?.trim() ?? '',
+                severity,
+                color: SEVERITY_COLOR[severity] ?? 'yellow',
+                onset: get('onset'),
+                expires: get('expires'),
+              }
+            })
+            // Same filtering as meteoalarm.php: no test messages, cancellations, green levels or expired bulletins.
+            .filter((w) => (!w.status || w.status === 'Actual') && w.messageType.toLowerCase() !== 'cancel')
+            .filter((w) => w.severity !== 'Minor' && !(w.expires && new Date(w.expires).getTime() < now))
+            .map(({ status, messageType, ...w }) => w)
           res.setHeader('Content-Type', 'application/json; charset=utf-8')
-          res.end(JSON.stringify({ warnings, updated: new Date().toISOString() }))
+          res.end(JSON.stringify({ warnings, updated: new Date().toISOString(), stale: false }))
         } catch {
           res.statusCode = 502
           res.setHeader('Content-Type', 'application/json; charset=utf-8')

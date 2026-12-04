@@ -1,12 +1,31 @@
 import './style.css'
-import { searchCity, reverseGeocode, fetchForecast, getBrowserLocation, fetchOfficialWarnings } from './api.js'
+import {
+  searchCity,
+  reverseGeocode,
+  fetchForecast,
+  fetchPrecipEnsemble,
+  getBrowserLocation,
+  fetchOfficialWarnings,
+} from './api.js'
 import { weatherInfo, degToCompass } from './weatherCodes.js'
-import { regionsForCoords } from './regions.js'
+import {
+  oblastByName,
+  oblastByNuts3,
+  oblastByIso,
+  oblastByGeonamesId,
+  oblastByBulgarianName,
+  nearestOblast,
+  warningOblastsFor,
+} from './regions.js'
+import { stormLevel, peakStormHour, STORM_LEVEL_LABEL, THUNDER_CODES } from './storm.js'
+import { createTimeFormat, daysBetween } from './time.js'
 import { WeatherMap } from './map.js'
 
 const STORAGE_KEY = 'vreme.location'
-const THUNDER_CODES = new Set([95, 96, 99])
-const DEFAULT_LOCATION = { lat: 42.6977, lon: 23.3219, name: 'София, България' }
+const DISPLAY_DAYS = 3
+const HOUR_SEC = 3600
+const GENERIC_PLACE_NAME = 'Моето местоположение'
+const DEFAULT_LOCATION = { lat: 42.6977, lon: 23.3219, name: 'София, България', countryCode: 'BG', oblast: 'Sofia-city' }
 
 const el = {
   searchInput: document.getElementById('search-input'),
@@ -25,21 +44,34 @@ const el = {
 }
 
 const state = {
-  location: null, // { lat, lon, name }
+  location: null, // { lat, lon, name, countryCode, oblast } — oblast is MeteoAlarm's region name
   forecast: null,
+  ensemble: null, // { time, members } — hourly precipitation of every ensemble member
   selectedDay: 0,
 }
 
 const AUTO_REFRESH_INTERVAL_MS = 10 * 60 * 1000 // 10 min
-let lastWarnings = []
+let warningsData = { warnings: [], updated: null, stale: false }
+let warningsLoaded = false
 let warningsExpanded = false
 let lastFetchAt = 0
+let refreshInFlight = false
+
+// Every async flow that ends in showing data checks it's still the latest of its kind,
+// so a slow, older response can never overwrite a newer one (e.g. the forecast of the
+// previous place showing up under the name of the place the user just picked).
+let forecastRequestId = 0
+let searchRequestId = 0
+let navigationId = 0 // bumped whenever the user picks a location
 
 const map = new WeatherMap('map')
 map.onFrameChange = ({ time, isForecast }) => {
   const d = new Date(time * 1000)
   const hhmm = d.toLocaleTimeString('bg-BG', { hour: '2-digit', minute: '2-digit' })
   el.radarTime.textContent = `${isForecast ? 'Прогноза' : 'Наблюдение'} · ${hhmm}`
+}
+map.onPlayStateChange = (playing) => {
+  el.radarPlay.textContent = playing ? '⏸️ Пауза' : '▶️ Анимация'
 }
 map.loadRadar()
 loadOfficialWarnings()
@@ -49,16 +81,19 @@ init()
 async function init() {
   const saved = readSavedLocation()
   if (saved) {
-    await setLocation(saved.lat, saved.lon, saved.name)
+    await setLocation(saved)
     return
   }
   // Show Sofia immediately so there's never a blank screen, then quietly try to
   // detect the real location in the background and swap to it if it's granted.
-  await setLocation(DEFAULT_LOCATION.lat, DEFAULT_LOCATION.lon, DEFAULT_LOCATION.name)
+  const startNavigation = navigationId
+  await setLocation(DEFAULT_LOCATION)
   try {
     const { lat, lon } = await getBrowserLocation()
-    const place = await reverseGeocode(lat, lon)
-    await setLocation(lat, lon, formatPlaceName(place) ?? 'Моето местоположение')
+    if (navigationId !== startNavigation) return // the user picked a place meanwhile — keep it
+    const loc = await locationFromCoords(lat, lon)
+    if (navigationId !== startNavigation) return
+    await setLocation(loc)
   } catch {
     // Permission denied, unavailable, or timed out — stay on the Sofia default.
   }
@@ -67,7 +102,8 @@ async function init() {
 function readSavedLocation() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    return raw ? JSON.parse(raw) : null
+    const loc = raw ? JSON.parse(raw) : null
+    return loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lon) ? loc : null
   } catch {
     return null
   }
@@ -82,52 +118,142 @@ function saveLocation(loc) {
 }
 
 function formatPlaceName(place) {
-  if (!place) return null
+  if (!place?.name) return null
   return [place.name, place.admin1, place.country].filter(Boolean).join(', ')
 }
 
-async function setLocation(lat, lon, name) {
-  state.location = { lat, lon, name }
-  state.selectedDay = 0
-  warningsExpanded = false
-  saveLocation(state.location)
-  map.setLocation(lat, lon, name)
-  renderOfficialWarnings(lastWarnings)
-  await refreshForecast()
-}
-
-async function refreshForecast({ silent = false } = {}) {
-  if (!state.location) return
-  if (!silent) el.currentCard.innerHTML = '<p class="loading">Зареждане на прогнозата…</p>'
-  try {
-    state.forecast = await fetchForecast(state.location.lat, state.location.lon)
-    lastFetchAt = Date.now()
-    renderAll()
-  } catch (err) {
-    if (!silent) el.currentCard.innerHTML = `<p class="error">Неуспешно зареждане: ${err.message}</p>`
+function locationFromSearchResult(r) {
+  const countryCode = r.country_code ? r.country_code.toUpperCase() : null
+  const oblast =
+    countryCode === 'BG'
+      ? (oblastByGeonamesId(r.admin1_id) ?? oblastByBulgarianName(r.admin1) ?? nearestOblast(r.latitude, r.longitude))
+      : null
+  return {
+    lat: r.latitude,
+    lon: r.longitude,
+    name: formatPlaceName(r) ?? r.name,
+    countryCode,
+    oblast: oblast?.name ?? null,
   }
 }
 
+async function locationFromCoords(lat, lon) {
+  const place = await reverseGeocode(lat, lon)
+  if (!place) {
+    // Lookup failed: we don't know the country, so fall back to the nearest oblast
+    // (which is only returned for points inside Bulgaria).
+    return { lat, lon, name: GENERIC_PLACE_NAME, countryCode: null, oblast: nearestOblast(lat, lon)?.name ?? null }
+  }
+  const oblast =
+    place.countryCode === 'BG'
+      ? (oblastByIso(place.iso) ?? oblastByBulgarianName(place.admin1) ?? nearestOblast(lat, lon))
+      : null
+  return {
+    lat,
+    lon,
+    name: formatPlaceName(place) ?? GENERIC_PLACE_NAME,
+    countryCode: place.countryCode,
+    oblast: oblast?.name ?? null,
+  }
+}
+
+async function setLocation(loc) {
+  const location = {
+    lat: loc.lat,
+    lon: loc.lon,
+    name: loc.name || GENERIC_PLACE_NAME,
+    countryCode: loc.countryCode ?? null,
+    oblast: loc.oblast !== undefined ? loc.oblast : (nearestOblast(loc.lat, loc.lon)?.name ?? null),
+  }
+  state.location = location
+  state.forecast = null
+  state.ensemble = null
+  state.selectedDay = 0
+  warningsExpanded = false
+  saveLocation(location)
+  map.setLocation(location.lat, location.lon, location.name)
+  clearForecastSections()
+  renderOfficialWarnings()
+  // Locations saved by older versions of the app carry no country/oblast — look them up.
+  if (loc.countryCode === undefined) upgradeSavedLocation(location)
+  await refreshForecast()
+}
+
+async function upgradeSavedLocation(location) {
+  const resolved = await locationFromCoords(location.lat, location.lon)
+  if (state.location !== location || resolved.countryCode == null) return
+  const upgraded = {
+    ...location,
+    countryCode: resolved.countryCode,
+    oblast: resolved.oblast,
+    name: location.name === GENERIC_PLACE_NAME ? resolved.name : location.name,
+  }
+  state.location = upgraded
+  saveLocation(upgraded)
+  renderOfficialWarnings()
+  if (state.forecast) renderAll()
+}
+
+async function refreshForecast({ silent = false } = {}) {
+  const location = state.location
+  if (!location) return
+  const requestId = ++forecastRequestId
+  if (!silent || !state.forecast) el.currentCard.innerHTML = '<p class="loading">Зареждане на прогнозата…</p>'
+  const ensemblePromise = fetchPrecipEnsemble(location.lat, location.lon).catch(() => null)
+  try {
+    const forecast = await fetchForecast(location.lat, location.lon)
+    if (requestId !== forecastRequestId) return
+    state.forecast = forecast
+    lastFetchAt = Date.now()
+    renderAll()
+  } catch (err) {
+    if (requestId !== forecastRequestId) return
+    if (!silent || !state.forecast) {
+      clearForecastSections()
+      el.currentCard.innerHTML = `<p class="error">Неуспешно зареждане: ${escapeHtml(err.message)}</p>`
+    }
+    return
+  }
+  // The ensemble range is extra information: render the forecast first, add the range when it arrives.
+  const ensemble = await ensemblePromise
+  if (requestId !== forecastRequestId || !ensemble) return
+  state.ensemble = ensemble
+  renderAll()
+}
+
 async function refreshEverything({ silent = false } = {}) {
-  await Promise.all([refreshForecast({ silent }), map.loadRadar(), loadOfficialWarnings()])
+  if (refreshInFlight) return
+  refreshInFlight = true
+  try {
+    await Promise.all([refreshForecast({ silent }), map.loadRadar(), loadOfficialWarnings()])
+  } finally {
+    refreshInFlight = false
+  }
 }
 
 async function loadOfficialWarnings() {
   try {
-    lastWarnings = await fetchOfficialWarnings()
-    renderOfficialWarnings(lastWarnings)
+    warningsData = await fetchOfficialWarnings()
+    warningsLoaded = true
+    renderOfficialWarnings()
   } catch {
-    el.officialWarnings.innerHTML = '<p class="error">Неуспешно зареждане на предупрежденията.</p>'
+    // After a successful load, keep showing that data — its "данните са от" line shows its age.
+    if (!warningsLoaded) {
+      el.officialWarnings.innerHTML = '<p class="error">Неуспешно зареждане на предупрежденията.</p>'
+    }
   }
 }
 
 // iOS "Add to Home Screen" apps stay frozen in the background with no browser
-// chrome to pull-to-refresh, so re-fetch whenever the app comes back to the foreground.
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && Date.now() - lastFetchAt > AUTO_REFRESH_INTERVAL_MS) {
+// chrome to pull-to-refresh, so re-fetch whenever the app comes back to the foreground —
+// and, while it stays open, every 10 minutes (radar frames and model runs update that often).
+function refreshIfStale() {
+  if (document.visibilityState === 'visible' && lastFetchAt && Date.now() - lastFetchAt > AUTO_REFRESH_INTERVAL_MS) {
     refreshEverything({ silent: true })
   }
-})
+}
+document.addEventListener('visibilitychange', refreshIfStale)
+setInterval(refreshIfStale, 60 * 1000)
 
 window.addEventListener('pageshow', (e) => {
   if (e.persisted) refreshEverything({ silent: true })
@@ -147,15 +273,17 @@ el.searchInput.addEventListener('input', () => {
   const q = el.searchInput.value.trim()
   clearTimeout(searchTimer)
   if (q.length < 2) {
+    searchRequestId++ // drop any response still in flight
     hideResults()
     return
   }
   searchTimer = setTimeout(async () => {
+    const requestId = ++searchRequestId
     try {
       const results = await searchCity(q)
-      renderSearchResults(results)
+      if (requestId === searchRequestId) renderSearchResults(results)
     } catch {
-      hideResults()
+      if (requestId === searchRequestId) hideResults()
     }
   }, 300)
 })
@@ -172,7 +300,7 @@ function renderSearchResults(results) {
   el.searchResults.innerHTML = results
     .map(
       (r, i) =>
-        `<li data-index="${i}"><strong>${r.name}</strong><span>${[r.admin1, r.country].filter(Boolean).join(', ')}</span></li>`
+        `<li data-index="${i}"><strong>${escapeHtml(r.name)}</strong><span>${escapeHtml([r.admin1, r.country].filter(Boolean).join(', '))}</span></li>`
     )
     .join('')
   el.searchResults.classList.remove('hidden')
@@ -181,7 +309,8 @@ function renderSearchResults(results) {
       const r = results[Number(li.dataset.index)]
       el.searchInput.value = ''
       hideResults()
-      setLocation(r.latitude, r.longitude, formatPlaceName(r) ?? r.name)
+      navigationId++
+      setLocation(locationFromSearchResult(r))
     })
   })
 }
@@ -193,10 +322,11 @@ function hideResults() {
 
 el.geoBtn.addEventListener('click', async () => {
   el.geoBtn.disabled = true
+  const myNavigation = ++navigationId
   try {
     const { lat, lon } = await getBrowserLocation()
-    const place = await reverseGeocode(lat, lon)
-    await setLocation(lat, lon, formatPlaceName(place) ?? 'Моето местоположение')
+    const loc = await locationFromCoords(lat, lon)
+    if (navigationId === myNavigation) await setLocation(loc)
   } catch (err) {
     alert('Неуспешно определяне на местоположението: ' + err.message)
   } finally {
@@ -206,8 +336,7 @@ el.geoBtn.addEventListener('click', async () => {
 
 // ---------- Radar controls ----------
 el.radarPlay.addEventListener('click', () => {
-  const playing = map.toggle()
-  el.radarPlay.textContent = playing ? '⏸️ Пауза' : '▶️ Анимация'
+  map.toggle() // the button text follows map.onPlayStateChange
 })
 
 el.windToggle.addEventListener('click', async () => {
@@ -218,112 +347,227 @@ el.windToggle.addEventListener('click', async () => {
   el.windToggle.disabled = false
 })
 
-// ---------- Rendering ----------
-function groupHourlyByDay(hourly, dayCount) {
-  const days = Array.from({ length: dayCount }, () => [])
-  hourly.time.forEach((t, i) => {
-    const dayIndex = Math.floor(i / 24)
-    if (dayIndex < dayCount) {
-      days[dayIndex].push({
-        time: t,
-        temp: hourly.temperature_2m[i],
-        precipProb: hourly.precipitation_probability[i],
-        precip: hourly.precipitation[i],
-        code: hourly.weathercode[i],
-        windSpeed: hourly.windspeed_10m[i],
-        windDir: hourly.winddirection_10m[i],
-        windGust: hourly.windgusts_10m[i],
-        cape: hourly.cape[i],
-      })
-    }
+// ---------- Formatting helpers ----------
+function escapeHtml(text) {
+  return String(text ?? '').replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]
+  )
+}
+
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v)
+const fmtRound = (v) => (isNum(v) ? String(Math.round(v)) : '—')
+const fmtFixed = (v, digits = 1) => (isNum(v) ? v.toFixed(digits) : '—')
+const fmtPercent = (v) => (isNum(v) ? `${Math.round(v)}%` : '—')
+
+function fmtVisibility(meters) {
+  if (!isNum(meters)) return '—'
+  if (meters < 1000) return `${Math.round(meters / 10) * 10} m`
+  if (meters >= 20000) return 'над 20 km'
+  return `${Math.round(meters / 1000)} km`
+}
+
+// ---------- Forecast model ----------
+// One entry per hour *block*: the hour that starts at `start` (unix seconds).
+// Open-Meteo reports precipitation, its probability, snowfall and gusts for the hour
+// *ending* at a timestamp, so the block starting at t[i] takes those from t[i + 1];
+// temperature, wind, CAPE and the weather code are instantaneous values at t[i].
+function buildHours(hourly) {
+  const t = hourly.time ?? []
+  const at = (name, i) => hourly[name]?.[i] ?? null
+  const hours = []
+  for (let i = 0; i < t.length - 1; i++) {
+    hours.push({
+      start: t[i],
+      temp: at('temperature_2m', i),
+      windSpeed: at('wind_speed_10m', i),
+      windDir: at('wind_direction_10m', i),
+      cape: at('cape', i),
+      code: at('weather_code', i),
+      isDay: at('is_day', i),
+      precip: at('precipitation', i + 1),
+      precipProb: at('precipitation_probability', i + 1),
+      snow: at('snowfall', i + 1),
+      gust: at('wind_gusts_10m', i + 1),
+    })
+  }
+  return hours
+}
+
+// Days are matched by calendar date in the location's time zone, so the list is right even
+// when the data is a few hours old (after midnight "Днес" really is today) or crosses a DST switch.
+function buildDays(forecast, fmt) {
+  const daily = forecast.daily ?? {}
+  const nowSec = Date.now() / 1000
+  const todayKey = fmt.dayKey(nowSec)
+  const hours = buildHours(forecast.hourly ?? {})
+  const days = []
+  ;(daily.time ?? []).forEach((t, i) => {
+    // Noon instead of midnight: immune to the ±1h of Open-Meteo's fixed offset around DST switches.
+    const midday = t + 12 * HOUR_SEC
+    const key = fmt.dayKey(midday)
+    const offset = daysBetween(todayKey, key)
+    if (offset < 0 || days.length >= DISPLAY_DAYS) return
+    const dayHours = hours.filter((h) => fmt.dayKey(h.start) === key)
+    days.push({
+      key,
+      offset,
+      midday,
+      code: daily.weather_code?.[i] ?? null,
+      tMax: daily.temperature_2m_max?.[i] ?? null,
+      tMin: daily.temperature_2m_min?.[i] ?? null,
+      sunrise: daily.sunrise?.[i] ?? null,
+      sunset: daily.sunset?.[i] ?? null,
+      // Today only lists the hours that haven't ended yet.
+      hours: offset === 0 ? dayHours.filter((h) => h.start + HOUR_SEC > nowSec) : dayHours,
+    })
   })
   return days
 }
 
-function formatTime(dateStr) {
-  return new Date(dateStr).toLocaleTimeString('bg-BG', { hour: '2-digit', minute: '2-digit' })
+function dayLabel(day, fmt) {
+  if (day.offset === 0) return 'Днес'
+  if (day.offset === 1) return 'Утре'
+  return fmt.weekday(day.midday)
 }
 
-function dayLabel(dateStr, index) {
-  if (index === 0) return 'Днес'
-  if (index === 1) return 'Утре'
-  const d = new Date(dateStr)
-  return d.toLocaleDateString('bg-BG', { weekday: 'long' })
+// 10th–90th percentile of the ensemble members' precipitation over the given hours:
+// "80% of the model's plausible outcomes fall in this range".
+function ensemblePrecipRange(hours) {
+  const ens = state.ensemble
+  if (!ens?.members?.length || !hours.length) return null
+  const index = new Map(ens.time.map((t, i) => [t, i]))
+  const sums = []
+  for (const member of ens.members) {
+    let sum = 0
+    let complete = true
+    for (const h of hours) {
+      const i = index.get(h.start + HOUR_SEC) // value for the hour ending at the block's end
+      const v = i == null ? null : member[i]
+      if (!isNum(v)) {
+        complete = false
+        break
+      }
+      sum += v
+    }
+    if (complete) sums.push(sum)
+  }
+  if (sums.length < 10) return null
+  sums.sort((a, b) => a - b)
+  return { low: quantile(sums, 0.1), high: quantile(sums, 0.9) }
 }
 
-function dayDate(dateStr) {
-  return new Date(dateStr).toLocaleDateString('bg-BG', { day: '2-digit', month: '2-digit' })
+function quantile(sorted, q) {
+  const pos = (sorted.length - 1) * q
+  const lo = Math.floor(pos)
+  const hi = Math.ceil(pos)
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo)
 }
 
-function remainingHours(hours, dayIdx) {
-  if (dayIdx !== 0) return hours
-  const now = new Date()
-  return hours.filter((h) => new Date(h.time) >= now - 30 * 60 * 1000)
+// ---------- Rendering ----------
+function clearForecastSections() {
+  el.alertBanner.classList.add('hidden')
+  el.alertBanner.innerHTML = ''
+  el.dayTabs.innerHTML = ''
+  el.hourlyTimeline.innerHTML = ''
+  el.dailySummary.innerHTML = ''
 }
 
 function renderAll() {
-  const { current, hourly, daily } = state.forecast
-  const days = groupHourlyByDay(hourly, daily.time.length)
+  const forecast = state.forecast
+  if (!forecast) return
+  const fmt = createTimeFormat(forecast.timezone)
+  const days = buildDays(forecast, fmt)
+  if (!days.length) {
+    clearForecastSections()
+    el.currentCard.innerHTML = '<p class="error">Няма данни за прогнозата.</p>'
+    return
+  }
+  if (state.selectedDay >= days.length) state.selectedDay = 0
+  const day = days[state.selectedDay]
 
-  renderAlertBanner(days, daily)
-  renderCurrentCard(current)
-  renderDayTabs(daily)
-  renderHourlyTimeline(remainingHours(days[state.selectedDay], state.selectedDay))
-  renderDailySummary(daily, remainingHours(days[state.selectedDay], state.selectedDay), state.selectedDay)
+  renderAlertBanner(days, fmt)
+  renderCurrentCard(forecast, fmt)
+  renderDayTabs(days, fmt)
+  renderHourlyTimeline(day.hours, fmt)
+  renderDailySummary(day, fmt)
 }
 
-function renderAlertBanner(days, daily) {
-  const now = new Date()
-  let firstThunder = null
-  days.forEach((hours, dayIdx) => {
-    hours.forEach((h) => {
-      if (!firstThunder && THUNDER_CODES.has(h.code) && new Date(h.time) >= now) {
-        firstThunder = { hour: h, dayIdx }
-      }
-    })
-  })
+function renderAlertBanner(days, fmt) {
+  let first = null
+  for (const day of days) {
+    const hour = day.hours.find((h) => stormLevel(h) === 3)
+    if (hour) {
+      first = { hour, day }
+      break
+    }
+  }
 
-  if (!firstThunder) {
+  if (!first) {
     el.alertBanner.classList.add('hidden')
     el.alertBanner.innerHTML = ''
     return
   }
-  const { hour, dayIdx } = firstThunder
-  const time = new Date(hour.time)
-  const dayText = dayIdx === 0 ? 'днес' : dayIdx === 1 ? 'утре' : time.toLocaleDateString('bg-BG', { weekday: 'long' })
-  const hhmm = time.toLocaleTimeString('bg-BG', { hour: '2-digit', minute: '2-digit' })
-  el.alertBanner.innerHTML = `⚡ Очаква се <strong>гръмотевична буря</strong> ${dayText} около ${hhmm} (вероятност за валеж ${hour.precipProb}%)`
+  const { hour, day } = first
+  const dayText = day.offset === 0 ? 'днес' : day.offset === 1 ? 'утре' : fmt.weekday(day.midday)
+  const what = THUNDER_CODES.has(hour.code)
+    ? 'Очаква се <strong>гръмотевична буря</strong>'
+    : 'Възможни са <strong>гръмотевични бури</strong>'
+  const details = [`вероятност за валеж ${fmtPercent(hour.precipProb)}`]
+  if (isNum(hour.cape) && hour.cape >= 100) details.push(`CAPE ${Math.round(hour.cape)} J/kg`)
+  el.alertBanner.innerHTML = `⚡ ${what} ${dayText} около ${fmt.time(hour.start)} (${details.join(', ')})`
   el.alertBanner.classList.remove('hidden')
 }
 
-function renderCurrentCard(current) {
-  const info = weatherInfo(current.weathercode)
+function renderCurrentCard(forecast, fmt) {
+  const c = forecast.current ?? {}
+  const info = weatherInfo(c.weather_code, c.is_day)
+  const snowingNow = isNum(c.snowfall) && c.snowfall > 0
+  const details = [
+    ['🌡️ Усеща се', `${fmtRound(c.apparent_temperature)}°`],
+    ['💨 Вятър', `${fmtRound(c.wind_speed_10m)} km/h ${degToCompass(c.wind_direction_10m)}`],
+    ['🌬️ Пориви', `${fmtRound(c.wind_gusts_10m)} km/h`],
+    ['💧 Влажност', fmtPercent(c.relative_humidity_2m)],
+    // Open-Meteo's "current" precipitation is the sum over the preceding 15 minutes.
+    snowingNow ? ['❄️ Сняг за 15 мин', `${fmtFixed(c.snowfall)} cm`] : ['🌧️ Валеж за 15 мин', `${fmtFixed(c.precipitation ?? 0)} mm`],
+  ]
+  if (isNum(c.visibility)) details.push(['👁️ Видимост', fmtVisibility(c.visibility)])
+
+  const updated = lastFetchAt
+    ? new Date(lastFetchAt).toLocaleTimeString('bg-BG', { hour: '2-digit', minute: '2-digit' })
+    : null
+  const deviceZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const otherZone = forecast.timezone && forecast.timezone !== deviceZone && forecast.timezone !== 'GMT'
+  const metaParts = []
+  if (updated) metaParts.push(`Обновено в ${updated}`)
+  if (otherZone) metaParts.push(`часовете са по местно време там (${escapeHtml(forecast.timezone)})`)
+
   el.currentCard.innerHTML = `
     <div class="current-main">
       <div class="current-icon">${info.icon}</div>
       <div>
-        <div class="current-location">${state.location.name}</div>
-        <div class="current-temp">${Math.round(current.temperature_2m)}°C</div>
+        <div class="current-location">${escapeHtml(state.location.name)}</div>
+        <div class="current-temp">${fmtRound(c.temperature_2m)}°C</div>
         <div class="current-desc">${info.desc}</div>
       </div>
     </div>
     <div class="current-details">
-      <div class="detail"><span>💨 Вятър</span><strong>${Math.round(current.windspeed_10m)} km/h ${degToCompass(current.winddirection_10m)}</strong></div>
-      <div class="detail"><span>🌧️ Валеж сега</span><strong>${current.precipitation ?? 0} mm</strong></div>
+      ${details.map(([label, value]) => `<div class="detail"><span>${label}</span><strong>${value}</strong></div>`).join('')}
     </div>
+    ${metaParts.length ? `<div class="current-updated">${metaParts.join(' · ')}</div>` : ''}
   `
 }
 
-function renderDayTabs(daily) {
-  el.dayTabs.innerHTML = daily.time
-    .map((t, i) => {
-      const info = weatherInfo(daily.weathercode[i])
+function renderDayTabs(days, fmt) {
+  el.dayTabs.innerHTML = days
+    .map((day, i) => {
+      const info = weatherInfo(day.code)
       const active = i === state.selectedDay ? 'active' : ''
       return `<button class="day-tab ${active}" data-index="${i}">
-        <span class="day-tab-label">${dayLabel(t, i)}</span>
-        <span class="day-tab-date">${dayDate(t)}</span>
+        <span class="day-tab-label">${dayLabel(day, fmt)}</span>
+        <span class="day-tab-date">${fmt.dayMonth(day.midday)}</span>
         <span class="day-tab-icon">${info.icon}</span>
-        <span class="day-tab-temps">${Math.round(daily.temperature_2m_max[i])}° / ${Math.round(daily.temperature_2m_min[i])}°</span>
+        <span class="day-tab-temps">${fmtRound(day.tMax)}° / ${fmtRound(day.tMin)}°</span>
       </button>`
     })
     .join('')
@@ -335,146 +579,206 @@ function renderDayTabs(daily) {
   })
 }
 
-function renderHourlyTimeline(hours) {
+function hourAmountText(h) {
+  if (isNum(h.snow) && h.snow > 0) return `${h.snow.toFixed(1)} cm ❄`
+  if (isNum(h.precip) && h.precip > 0) return `${h.precip.toFixed(1)} mm`
+  return '—'
+}
+
+function renderHourlyTimeline(hours, fmt) {
   el.hourlyTimeline.innerHTML = hours
     .map((h) => {
-      const info = weatherInfo(h.code)
-      const time = new Date(h.time)
-      const hhmm = time.toLocaleTimeString('bg-BG', { hour: '2-digit', minute: '2-digit' })
-      const thunderBadge = THUNDER_CODES.has(h.code) ? '<span class="badge-thunder">⚡</span>' : ''
-      return `<div class="hour-card ${THUNDER_CODES.has(h.code) ? 'hour-card-thunder' : ''}">
-        <div class="hour-time">${hhmm}</div>
+      const info = weatherInfo(h.code, h.isDay)
+      const stormy = stormLevel(h) === 3
+      const thunderBadge = stormy ? '<span class="badge-thunder">⚡</span>' : ''
+      const period = `${fmt.time(h.start)}–${fmt.time(h.start + HOUR_SEC)}`
+      return `<div class="hour-card ${stormy ? 'hour-card-thunder' : ''}">
+        <div class="hour-time">${fmt.time(h.start)}</div>
         <div class="hour-icon">${info.icon}${thunderBadge}</div>
-        <div class="hour-temp">${Math.round(h.temp)}°</div>
-        <div class="hour-precip">
-          <span class="precip-prob">${h.precipProb}%</span>
-          <span class="precip-amount">${h.precip > 0 ? h.precip.toFixed(1) + ' mm' : '—'}</span>
+        <div class="hour-temp">${fmtRound(h.temp)}°</div>
+        <div class="hour-precip" title="Валеж между ${period}">
+          <span class="precip-prob">${fmtPercent(h.precipProb)}</span>
+          <span class="precip-amount">${hourAmountText(h)}</span>
         </div>
         <div class="hour-wind">
           <span class="wind-arrow" style="transform: rotate(${(h.windDir ?? 0) + 180}deg)">↑</span>
-          <span>${Math.round(h.windSpeed)} km/h ${degToCompass(h.windDir)}</span>
+          <span>${fmtRound(h.windSpeed)} km/h ${degToCompass(h.windDir)}</span>
         </div>
       </div>`
     })
     .join('')
 }
 
-function renderDailySummary(daily, hours, dayIdx) {
-  // High CAPE alone just means the atmosphere *could* support a storm — without a
-  // triggering mechanism it may never actually rain. Only treat it as a real risk
-  // when the model's own precipitation chance backs it up, so this badge doesn't
-  // contradict the 0%/clear-sky hour cards right next to it.
-  const MIN_CORROBORATING_PRECIP_PROB = 15
-  let peakHour = null
-  hours
-    .filter((h) => (h.precipProb ?? 0) >= MIN_CORROBORATING_PRECIP_PROB)
-    .forEach((h) => {
-      if ((h.cape ?? 0) > (peakHour?.cape ?? -1)) peakHour = h
-    })
-  let maxGustHour = null
-  hours.forEach((h) => {
-    if ((h.windGust ?? 0) > (maxGustHour?.windGust ?? -1)) maxGustHour = h
-  })
-  const maxPrecipProb = Math.max(0, ...hours.map((h) => h.precipProb ?? 0))
+// Every value here is computed from the same hours the timeline above shows — for today
+// that's the rest of the day, for other days the whole day — so the numbers never mix scopes.
+function renderDailySummary(day, fmt) {
+  const hours = day.hours
+  const isToday = day.offset === 0
+  const caption = isToday
+    ? hours.length
+      ? `Обобщение за остатъка от деня (от ${fmt.time(hours[0].start)})`
+      : 'Денят приключи'
+    : 'Обобщение за целия ден'
 
-  const isToday = dayIdx === 0
-  // The percentage shown is the model's own precipitation chance for the peak-instability
-  // hour, not a fabricated "storm probability" — CAPE has no defined probability mapping.
-  const stormChance = peakHour?.precipProb ?? 0
-  const riskLevel = stormChance >= 50 ? 3 : stormChance >= 30 ? 2 : stormChance >= MIN_CORROBORATING_PRECIP_PROB ? 1 : 0
-  const peakTimeLabel = peakHour ? formatTime(peakHour.time) : null
-  const riskTiming = !hours.length
-    ? 'денят приключи'
-    : peakTimeLabel
-      ? `около ${peakTimeLabel}${isToday ? '' : ' ' + dayLabel(daily.time[dayIdx], dayIdx).toLowerCase()}`
-      : null
+  const values = (key) => hours.map((h) => h[key]).filter(isNum)
+  const temps = values('temp')
+  const precips = values('precip')
+  const probs = values('precipProb')
+  const snowSum = values('snow').reduce((a, b) => a + b, 0)
+  const precipSum = precips.length ? precips.reduce((a, b) => a + b, 0) : null
+  const maxProb = probs.length ? Math.max(...probs) : null
+  let gustHour = null
+  for (const h of hours) {
+    if (isNum(h.gust) && (!gustHour || h.gust > gustHour.gust)) gustHour = h
+  }
+
+  const range = ensemblePrecipRange(hours)
+  let rangeText = ''
+  if (range && range.high >= 0.1) {
+    const low = range.low.toFixed(1)
+    const high = range.high.toFixed(1)
+    rangeText = low === high ? `вероятно около ${low} mm` : `вероятно ${low}–${high} mm`
+  }
+
+  const storm = peakStormHour(hours)
+  const riskLevel = storm?.level ?? 0
+  const riskDetails = storm
+    ? [`около ${fmt.time(storm.hour.start)}`, isNum(storm.hour.cape) && storm.hour.cape >= 100 ? `CAPE ${Math.round(storm.hour.cape)} J/kg` : null]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
 
   el.dailySummary.innerHTML = `
-    <div class="summary-item"><span>🌡️ Мин / Макс</span><strong>${Math.round(daily.temperature_2m_min[dayIdx])}° / ${Math.round(daily.temperature_2m_max[dayIdx])}°</strong></div>
-    <div class="summary-item"><span>🌧️ Общо валеж</span><strong>${daily.precipitation_sum[dayIdx].toFixed(1)} mm</strong></div>
-    <div class="summary-item"><span>☔ Вер. за валеж</span><strong>${maxPrecipProb}%</strong></div>
+    <div class="summary-caption">${caption}</div>
+    <div class="summary-item"><span>🌡️ Мин / Макс</span><strong>${temps.length ? `${fmtRound(Math.min(...temps))}° / ${fmtRound(Math.max(...temps))}°` : '—'}</strong></div>
+    <div class="summary-item">
+      <span>🌧️ Общо валеж</span>
+      <strong>${fmtFixed(precipSum)} mm</strong>
+      ${rangeText ? `<small title="Диапазон от 40-те варианта на ансамбловата прогноза (10-и до 90-и персентил)">${rangeText}</small>` : ''}
+    </div>
+    ${snowSum > 0 ? `<div class="summary-item"><span>❄️ Сняг</span><strong>${snowSum.toFixed(1)} cm</strong></div>` : ''}
+    <div class="summary-item"><span>☔ Вер. за валеж</span><strong>${fmtPercent(maxProb)}</strong></div>
     <div class="summary-item">
       <span>💨 Пориви</span>
-      <strong>${Math.round(maxGustHour?.windGust ?? 0)} km/h ${degToCompass(maxGustHour?.windDir)}</strong>
-      ${maxGustHour ? `<small>около ${formatTime(maxGustHour.time)}</small>` : ''}
+      <strong>${fmtRound(gustHour?.gust)} km/h ${degToCompass(gustHour?.windDir)}</strong>
+      ${gustHour ? `<small>${fmt.time(gustHour.start)}–${fmt.time(gustHour.start + HOUR_SEC)}</small>` : ''}
     </div>
-    <div class="summary-item"><span>☀️ Изгрев / Залез</span><strong>${formatTime(daily.sunrise[dayIdx])} / ${formatTime(daily.sunset[dayIdx])}</strong></div>
+    <div class="summary-item"><span>☀️ Изгрев / Залез</span><strong>${isNum(day.sunrise) ? fmt.time(day.sunrise) : '—'} / ${isNum(day.sunset) ? fmt.time(day.sunset) : '—'}</strong></div>
     <div class="summary-item summary-risk risk-${riskLevel}">
       <span>⚡ Риск от буря</span>
-      <strong>${stormChance}%</strong>
-      ${riskTiming ? `<small>${riskTiming}</small>` : ''}
+      <strong>${STORM_LEVEL_LABEL[riskLevel]}</strong>
+      ${riskDetails ? `<small>${riskDetails}</small>` : ''}
     </div>
   `
 }
 
+// ---------- Official warnings ----------
 const SEVERITY_LABEL = { yellow: 'Жълто предупреждение', orange: 'Оранжево предупреждение', red: 'Червено предупреждение' }
 
-function formatDateRange(onsetIso, expiresIso) {
-  const opts = { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }
-  const onset = onsetIso ? new Date(onsetIso).toLocaleString('bg-BG', opts) : '?'
-  const expires = expiresIso ? new Date(expiresIso).toLocaleString('bg-BG', opts) : '?'
-  return `${onset} – ${expires}`
+// MeteoAlarm's Bulgarian feed only has short English event names ("Strong wind!", "Cold!").
+const HAZARDS = [
+  { match: /thunder/, label: 'Гръмотевични бури', icon: '⛈️' },
+  { match: /snow|ice/, label: 'Сняг / поледица', icon: '❄️' },
+  { match: /flood/, label: 'Наводнения', icon: '🌊' },
+  { match: /rain/, label: 'Интензивни валежи', icon: '🌧️' },
+  { match: /wind/, label: 'Силен вятър', icon: '💨' },
+  { match: /fog/, label: 'Мъгла', icon: '🌫️' },
+  { match: /low.?temperature|cold/, label: 'Ниски температури', icon: '🥶' },
+  { match: /high.?temperature|heat/, label: 'Високи температури', icon: '🌡️' },
+  { match: /fire/, label: 'Опасност от горски пожари', icon: '🔥' },
+  { match: /coastal/, label: 'Опасни явления по крайбрежието', icon: '🌊' },
+  { match: /avalanche/, label: 'Лавини', icon: '🏔️' },
+  { match: /drought/, label: 'Засушаване', icon: '🌵' },
+]
+
+function describeHazard(w) {
+  for (const text of [w.event, w.title]) {
+    const t = (text ?? '').toLowerCase()
+    const hit = t ? HAZARDS.find((h) => h.match.test(t)) : null
+    if (hit) return hit
+  }
+  return { label: w.event || 'Предупреждение', icon: '⚠️' }
 }
 
-function hazardIcon(eventText) {
-  const t = (eventText ?? '').toLowerCase()
-  if (t.includes('thunderstorm')) return '⛈️'
-  if (t.includes('flood') || t.includes('rain')) return '🌧️'
-  if (t.includes('wind')) return '💨'
-  if (t.includes('snow') || t.includes('ice')) return '❄️'
-  if (t.includes('fog')) return '🌫️'
-  if (t.includes('heat') || t.includes('fire')) return '🔥'
-  if (t.includes('cold')) return '🥶'
-  if (t.includes('avalanche')) return '🏔️'
-  if (t.includes('drought')) return '🌵'
-  return '⚠️'
+// Warnings are Bulgarian, so their times are shown in Bulgarian time wherever the device is.
+const WARNING_TIME_FORMAT = new Intl.DateTimeFormat('bg-BG', {
+  timeZone: 'Europe/Sofia',
+  day: '2-digit',
+  month: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+})
+
+function formatWarningTime(iso) {
+  const d = iso ? new Date(iso) : null
+  return d && !Number.isNaN(d.getTime()) ? WARNING_TIME_FORMAT.format(d) : '?'
 }
 
-function escapeHtml(text) {
-  const div = document.createElement('div')
-  div.textContent = text ?? ''
-  return div.innerHTML
+function warningOblast(w) {
+  return oblastByNuts3(w.nuts3) ?? oblastByName(w.region)
 }
 
 function warningCardHtml(w) {
-  return `<div class="warning-card warning-${w.color}">
-    <div class="warning-icon">${hazardIcon(w.event)}</div>
+  const color = SEVERITY_LABEL[w.color] ? w.color : 'yellow'
+  const hazard = describeHazard(w)
+  const region = warningOblast(w)?.bg ?? w.region
+  return `<div class="warning-card warning-${color}">
+    <div class="warning-icon">${hazard.icon}</div>
     <div class="warning-body">
-      <div class="warning-title">${SEVERITY_LABEL[w.color] ?? 'Предупреждение'} — ${escapeHtml(w.region)}</div>
-      <div class="warning-event">${escapeHtml(w.event)}</div>
-      <div class="warning-period">${formatDateRange(w.onset, w.expires)}</div>
+      <div class="warning-title">${SEVERITY_LABEL[color]} — ${escapeHtml(region)}</div>
+      <div class="warning-event">${escapeHtml(hazard.label)}</div>
+      <div class="warning-period">${formatWarningTime(w.onset)} – ${formatWarningTime(w.expires)}</div>
     </div>
   </div>`
 }
 
-function renderOfficialWarnings(warnings) {
+function warningsMetaHtml() {
+  const { updated, stale } = warningsData
+  if (!updated) return ''
+  const when = new Date(updated).toLocaleString('bg-BG', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  const staleNote = stale ? ' — няма връзка с MeteoAlarm, възможно е да са остарели' : ''
+  return `<p class="warnings-meta">Данните са от ${when}${staleNote}</p>`
+}
+
+function renderOfficialWarnings() {
+  if (!warningsLoaded) return // keep "Зареждане…" (or the load error) until the first response
   const now = new Date()
-  const active = warnings.filter((w) => !w.expires || new Date(w.expires) >= now)
-  const myRegions = regionsForCoords(state.location?.lat, state.location?.lon).map((r) => r.toLowerCase())
-  const local = myRegions.length ? active.filter((w) => myRegions.includes(w.region.toLowerCase())) : []
-  const others = myRegions.length ? active.filter((w) => !myRegions.includes(w.region.toLowerCase())) : active
+  const active = warningsData.warnings.filter((w) => !w.expires || new Date(w.expires) >= now)
+  const loc = state.location
+  const outsideBulgaria = Boolean(loc?.countryCode) && loc.countryCode !== 'BG'
+  const myOblasts = outsideBulgaria ? [] : warningOblastsFor(loc?.oblast)
+  const isLocal = (w) => {
+    const o = warningOblast(w)
+    return Boolean(o) && myOblasts.includes(o)
+  }
+  const local = active.filter(isLocal)
+  const others = active.filter((w) => !isLocal(w))
+  const meta = warningsMetaHtml()
 
   if (!active.length) {
-    el.officialWarnings.innerHTML = '<p class="no-warnings">Няма активни официални предупреждения в момента.</p>'
+    el.officialWarnings.innerHTML = '<p class="no-warnings">Няма активни официални предупреждения в момента.</p>' + meta
     return
   }
 
-  const shown = warningsExpanded ? active : local
-  const cardsHtml = shown.length
-    ? shown.map(warningCardHtml).join('')
-    : `<p class="no-warnings">Няма активни предупреждения за ${escapeHtml(state.location?.name ?? 'твоя регион')} в момента.</p>`
+  let emptyText
+  if (outsideBulgaria) emptyText = 'Официалните предупреждения на НИМХ се отнасят само за България.'
+  else if (!myOblasts.length) emptyText = 'Не е известно в коя област е това място.'
+  else emptyText = `Няма активни предупреждения за ${escapeHtml(loc?.name ?? 'твоя регион')} в момента.`
+
+  const shown = warningsExpanded ? [...local, ...others] : local
+  const cardsHtml = shown.length ? shown.map(warningCardHtml).join('') : `<p class="no-warnings">${emptyText}</p>`
 
   const toggleHtml = others.length
     ? `<button id="warnings-toggle" class="warnings-toggle">${warningsExpanded ? '⌃ Скрий останалите' : `⌄ Виж всички за България (${active.length})`}</button>`
     : ''
 
-  el.officialWarnings.innerHTML = cardsHtml + toggleHtml
+  el.officialWarnings.innerHTML = cardsHtml + toggleHtml + meta
 
   const toggleBtn = document.getElementById('warnings-toggle')
   if (toggleBtn) {
     toggleBtn.addEventListener('click', () => {
       warningsExpanded = !warningsExpanded
-      renderOfficialWarnings(lastWarnings)
+      renderOfficialWarnings()
     })
   }
 }

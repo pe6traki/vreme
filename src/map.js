@@ -16,6 +16,16 @@ const RADAR_OPTIONS = '1_1' // smooth_snow
 const WIND_GRID_SIZE = 3 // 3x3 points across the visible map area — a coarser grid reads as a coherent flow, not noise
 const WIND_RELOAD_DEBOUNCE_MS = 700
 
+// Leaflet lets the map scroll past the antimeridian, so visible longitudes can fall outside
+// ±180° (and latitudes near the poles beyond what the forecast API accepts) — normalize both.
+function wrapLon(lon) {
+  return ((((lon + 180) % 360) + 360) % 360) - 180
+}
+
+function clampLat(lat) {
+  return Math.max(-85, Math.min(85, lat))
+}
+
 function buildWindGrid(bounds, size) {
   const sw = bounds.getSouthWest()
   const ne = bounds.getNorthEast()
@@ -24,16 +34,19 @@ function buildWindGrid(bounds, size) {
   const points = []
   for (let i = 1; i <= size; i++) {
     for (let j = 1; j <= size; j++) {
-      points.push({ lat: sw.lat + latStep * i, lon: sw.lng + lonStep * j })
+      const lat = sw.lat + latStep * i
+      const lon = sw.lng + lonStep * j
+      // `mapLat/mapLon` place the arrow where it is on screen; `lat/lon` is what gets requested.
+      points.push({ lat: clampLat(lat), lon: wrapLon(lon), mapLat: lat, mapLon: lon })
     }
   }
   return points
 }
 
-// Thresholds tuned for ~850hPa wind speeds, which run higher than surface (10m) wind.
+// Thresholds tuned for ~700hPa wind speeds, which run well above surface (10m) wind.
 function windLevel(speed) {
-  if (speed < 20) return 'weak'
-  if (speed < 45) return 'medium'
+  if (speed < 30) return 'weak'
+  if (speed < 60) return 'medium'
   return 'strong'
 }
 
@@ -60,21 +73,28 @@ export class WeatherMap {
     this.timer = null
 
     this.onFrameChange = null
+    this.onPlayStateChange = null
 
     this.windLayer = L.layerGroup().addTo(this.map)
     this.windEnabled = true
     this.windReloadTimer = null
+    this.windRequestId = 0
     this.map.on('moveend zoomend', () => {
       if (this.windEnabled) this.scheduleWindReload()
     })
   }
 
   setLocation(lat, lon, label) {
+    // setView fires moveend, which already (re)loads the wind field through scheduleWindReload.
     this.map.setView([lat, lon], 9)
     if (this.marker) this.marker.remove()
     this.marker = L.marker([lat, lon]).addTo(this.map)
-    if (label) this.marker.bindPopup(label).openPopup()
-    if (this.windEnabled) this.loadWindField()
+    if (label) {
+      // Pass a DOM node, not a string: Leaflet inserts string popups as HTML.
+      const content = document.createElement('div')
+      content.textContent = label
+      this.marker.bindPopup(content).openPopup()
+    }
   }
 
   async loadRadar() {
@@ -137,12 +157,16 @@ export class WeatherMap {
     if (this.playing || !this.frames.length) return
     this.playing = true
     this.timer = setInterval(() => this.next(), 600)
+    this.onPlayStateChange?.(true)
   }
 
   stop() {
+    const wasPlaying = this.playing
     this.playing = false
     if (this.timer) clearInterval(this.timer)
     this.timer = null
+    // Also fires when a refresh stops the animation, so the button never says "Пауза" while stopped.
+    if (wasPlaying) this.onPlayStateChange?.(false)
   }
 
   toggle() {
@@ -161,15 +185,21 @@ export class WeatherMap {
   }
 
   async loadWindField() {
+    const requestId = ++this.windRequestId
     const points = buildWindGrid(this.map.getBounds(), WIND_GRID_SIZE)
     try {
       const data = await fetchWindGrid(points)
+      // A newer request (the map moved again meanwhile) owns the layer now.
+      if (requestId !== this.windRequestId) return
       this.windLayer.clearLayers()
-      data.forEach((p) => {
+      data.forEach((p, i) => {
         if (p.speed == null || p.dir == null) return
-        L.marker([p.lat, p.lon], { icon: windIcon(p.speed, p.dir), interactive: false }).addTo(this.windLayer)
+        L.marker([points[i].mapLat, points[i].mapLon], { icon: windIcon(p.speed, p.dir), interactive: false }).addTo(
+          this.windLayer
+        )
       })
     } catch (err) {
+      if (requestId === this.windRequestId) this.windLayer.clearLayers() // don't leave stale arrows
       console.error(err)
     }
   }
